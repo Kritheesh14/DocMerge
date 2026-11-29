@@ -1,7 +1,10 @@
 import io
 import os
 import shutil
+import socket
+import subprocess
 import tempfile
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -12,7 +15,8 @@ app = Flask(__name__)
 app.secret_key = os.urandom(24)
 
 UPLOAD_FOLDER = tempfile.mkdtemp(prefix="merger_")
-ALLOWED_EXTENSIONS = {".pdf", ".pptx", ".ppt"}
+PDF_EXTS, PPT_EXTS, WORD_EXTS = {".pdf"}, {".pptx", ".ppt"}, {".docx", ".doc"}
+ALLOWED_EXTENSIONS = PDF_EXTS | PPT_EXTS | WORD_EXTS
 MAX_FILES = 20
 
 # Point-to-EMU conversion factor used when laying out converted PPTX slides
@@ -23,17 +27,31 @@ def allowed(filename):
     return Path(filename).suffix.lower() in ALLOWED_EXTENSIONS
 
 
+def kind_of(name_or_ext):
+    """'pdf' | 'ppt' | 'word' for a filename or extension (None if unsupported)."""
+    ext = name_or_ext.lower() if name_or_ext.startswith(".") else Path(name_or_ext).suffix.lower()
+    return "pdf" if ext in PDF_EXTS else "ppt" if ext in PPT_EXTS else "word" if ext in WORD_EXTS else None
+
+
 def session_dir(sid):
     d = Path(UPLOAD_FOLDER) / sid
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
+@app.after_request
+def no_cache(resp):
+    """Always serve fresh HTML/CSS/JS so UI updates show up without a hard refresh."""
+    if request.path == "/" or request.path.startswith("/static/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.route("/")
 def index():
     if "sid" not in session:
         session["sid"] = str(uuid.uuid4())
-    return render_template("index.html")
+    return render_template("index.html", v=int(time.time()))
 
 
 @app.route("/upload", methods=["POST"])
@@ -441,3 +459,4 @@ def pptx_to_pdf(pptx_path, out_dir):
 
 if __name__ == "__main__":
     app.run(debug=True, port=5000)
+
