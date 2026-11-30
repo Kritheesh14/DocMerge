@@ -202,24 +202,17 @@ def merge():
         elif not use_mixed and all_word:
             out, mime, dl_name = (merge_docx(paths), DOCX_MIME, f"{custom_name}.docx")
         else:
-            pdf_paths = []
-            tmpdir = tempfile.mkdtemp()
-            try:
-                for safe, orig in entries:
-                    p = str(sdir / safe)
-                    if Path(orig).suffix.lower() == ".pdf":
-                        pdf_paths.append(p)
-                    else:
-                        pdf_paths.append(pptx_to_pdf(p, tmpdir))
-                out = merge_pdfs(pdf_paths)
-            finally:
-                shutil.rmtree(tmpdir, ignore_errors=True)
-            mime, dl_name = "application/pdf", f"{custom_name}.pdf"
+            # any mix of PDF / PowerPoint / Word -> one PDF
+            pdf_paths = [p if kind_of(orig) == "pdf" else office_to_pdf(p, tmpdir)
+                         for p, (_, orig) in zip(paths, entries)]
+            out, mime, dl_name = merge_pdfs(pdf_paths), "application/pdf", f"{custom_name}.pdf"
 
         return send_file(out, mimetype=mime,
                          as_attachment=True, download_name=dl_name)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -228,19 +221,26 @@ PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presen
 
 @app.route("/convert/<kind>", methods=["POST"])
 def convert(kind):
-    """Convert PDFs to Word (kind=word) or PowerPoint (kind=ppt).
+    """Convert files to Word (kind=word), PowerPoint (kind=ppt) or PDF (kind=pdf).
 
-    Accepts either JSON {"ids": [...]} naming PDFs already in the session queue
-    (used by the console), or a legacy multipart upload with a single "file".
-    One result is returned directly; several are returned as a zip."""
-    converters = {"word": (pdf_to_docx, ".docx", DOCX_MIME), "ppt": (pdf_to_pptx, ".pptx", PPTX_MIME)}
-    if kind not in converters:
+    Accepts PDF, PowerPoint and Word files.  Anything that isn't a PDF is first
+    turned into a PDF, then converted on to the target.  Files that are already
+    in the target format are skipped.  Takes either JSON {"ids": [...]} naming
+    files already in the session queue (used by the console), or a legacy
+    multipart upload with a single "file".  One result is returned directly;
+    several are returned as a zip."""
+    targets = {  # kind -> (output ext, mime, PDF->target function, kind of file to skip)
+        "word": (".docx", DOCX_MIME, pdf_to_docx, "word"),
+        "ppt":  (".pptx", PPTX_MIME, pdf_to_pptx, "ppt"),
+        "pdf":  (".pdf", "application/pdf", None, "pdf"),
+    }
+    if kind not in targets:
         return jsonify({"error": "Unknown conversion."}), 404
-    fn, ext, mime = converters[kind]
+    ext, mime, fn, skip_kind = targets[kind]
 
     tmpdir = tempfile.mkdtemp(prefix="conv_")
     try:
-        sources = []  # (path, display stem)
+        sources = []  # (path, display stem, original filename)
         f = request.files.get("file")
         if f:
             if not f.filename or Path(f.filename).suffix.lower() != ".pdf":
