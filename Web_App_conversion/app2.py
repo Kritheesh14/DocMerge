@@ -180,26 +180,27 @@ def merge():
         custom_name = "merged"
 
     paths = [str(sdir / safe) for safe, _ in entries]
-    exts = {Path(orig).suffix.lower() for _, orig in entries}
-    all_pdf  = exts <= {".pdf"}
-    all_pptx = exts <= {".pptx", ".ppt"}
+    kinds = {kind_of(orig) for _, orig in entries}
+    all_pdf, all_pptx, all_word = kinds <= {"pdf"}, kinds <= {"ppt"}, kinds <= {"word"}
 
-    # mode comes from the console: pdf | pptx | mixed (omitted = auto-detect)
+    # mode comes from the console: pdf | pptx | docx | mixed (omitted = auto-detect)
     mode = (req_data.get("mode") or "auto").lower()
     if mode == "pdf" and not all_pdf:
-        return jsonify({"error": "Queue contains presentations. Use Mixed."}), 400
+        return jsonify({"error": "Queue has files that aren't PDFs. Use Mixed."}), 400
     if mode in ("pptx", "ppt") and not all_pptx:
-        return jsonify({"error": "Queue contains PDFs. Use Mixed."}), 400
-    use_mixed = mode == "mixed" or (mode == "auto" and not (all_pdf or all_pptx))
+        return jsonify({"error": "Queue has files that aren't presentations. Use Mixed."}), 400
+    if mode in ("docx", "word") and not all_word:
+        return jsonify({"error": "Queue has files that aren't Word documents. Use Mixed."}), 400
+    use_mixed = mode == "mixed" or (mode == "auto" and not (all_pdf or all_pptx or all_word))
 
+    tmpdir = tempfile.mkdtemp(prefix="merge_")
     try:
         if not use_mixed and all_pdf:
             out, mime, dl_name = merge_pdfs(paths), "application/pdf", f"{custom_name}.pdf"
         elif not use_mixed and all_pptx:
-            out, mime, dl_name = (merge_pptx(paths),
-                                  "application/vnd.openxmlformats-officedocument"
-                                  ".presentationml.presentation",
-                                  f"{custom_name}.pptx")
+            out, mime, dl_name = (merge_pptx(paths), PPTX_MIME, f"{custom_name}.pptx")
+        elif not use_mixed and all_word:
+            out, mime, dl_name = (merge_docx(paths), DOCX_MIME, f"{custom_name}.docx")
         else:
             pdf_paths = []
             tmpdir = tempfile.mkdtemp()
@@ -459,4 +460,3 @@ def pptx_to_pdf(pptx_path, out_dir):
 
 if __name__ == "__main__":
     app.run(debug=True, port=5000)
-
