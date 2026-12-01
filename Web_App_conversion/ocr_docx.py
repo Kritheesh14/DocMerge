@@ -557,3 +557,307 @@ def _build_rows(words: List[Word], scanned: bool) -> List[Row]:
 # Rows -> paragraphs
 # --------------------------------------------------------------------------- #
 @dataclass
+class Para:
+    rows: List[Row]
+    align: str = "left"           # left | center | right | justify
+    left_indent: float = 0        # px
+    first_indent: float = 0       # px (can be negative = hanging)
+    size_pt: float = 12
+    space_before_pt: float = 0
+    line_mult: float = 1.0
+
+
+def _page_geometry(rows: List[Row], page_w_px: float):
+    single = [r for r in rows if not r.tabbed]
+    wide = [r for r in single if (r.x1 - r.x0) > 0.5 * page_w_px]
+    pool = wide or single or rows
+    left = statistics.median(r.x0 for r in pool)
+    right = statistics.median(r.x1 for r in pool)
+    if not wide:
+        # only short lines (a title + a few items): assume symmetric margins
+        left = float(np.percentile([r.x0 for r in pool], 10))
+        right = max(float(np.percentile([r.x1 for r in pool], 90)), page_w_px - left)
+    return left, right
+
+
+def _classify_rows(rows, page_w_px, left, right):
+    cx = page_w_px / 2
+    for r in rows:
+        r.cls = "left"
+        if r.tabbed:
+            continue
+        free_l, free_r = r.x0 - left, right - r.x1
+        if abs((r.x0 + r.x1) / 2 - cx) < 0.03 * page_w_px and free_l > 0.06 * page_w_px \
+                and free_r > 0.06 * page_w_px:
+            r.cls = "center"
+        elif free_r < 0.02 * page_w_px and free_l > 0.25 * page_w_px:
+            r.cls = "right"
+
+
+def _build_paragraphs(rows, page_w_px, left, right, size_of, pitch_px, scale):
+    paras: List[Para] = []
+    prev: Optional[Row] = None
+    cur: List[Row] = []
+
+    def should_break(p: Row, r: Row) -> bool:
+        if p.tabbed or r.tabbed or p.cls != r.cls:
+            return True
+        sp, sr = size_of(p), size_of(r)
+        if abs(sp - sr) > 0.15 * max(sp, sr):
+            return True
+        if r.yc - p.yc > 1.3 * pitch_px:
+            return True
+        if r.cls == "left":
+            if p.x1 < right - 0.10 * page_w_px:          # previous line ended early
+                return True
+            if r.x0 > p.x0 + 0.03 * page_w_px:           # new line is indented
+                return True
+        return False
+
+    def close():
+        if cur:
+            paras.append(Para(rows=list(cur)))
+            cur.clear()
+
+    for r in rows:
+        if prev is not None and should_break(prev, r):
+            close()
+        cur.append(r)
+        prev = r
+    close()
+
+    # per-paragraph formatting
+    for p in paras:
+        first = p.rows[0]
+        p.size_pt = size_of(first)
+        cls = first.cls
+        if cls in ("center", "right"):
+            p.align = cls
+        elif first.tabbed:
+            p.align = "left"
+        else:
+            rest_left = min(r.x0 for r in p.rows[1:]) if len(p.rows) > 1 else first.x0
+            li = rest_left - left
+            if len(p.rows) == 1:
+                fi = first.x0 - left
+                if fi > 0.1 * page_w_px:
+                    p.left_indent, p.first_indent = fi, 0
+                else:
+                    p.left_indent, p.first_indent = 0, (fi if fi > 0.012 * page_w_px else 0)
+            else:
+                p.left_indent = max(li, 0) if li > 0.02 * page_w_px else 0
+                fi = first.x0 - (left + p.left_indent)
+                p.first_indent = fi if abs(fi) > 0.012 * page_w_px else 0
+            if len(p.rows) >= 2 and all(r.x1 >= right - 0.025 * page_w_px for r in p.rows[:-1]):
+                p.align = "justify"
+    return paras
+
+
+def _join_row_texts(rows: List[Row]):
+    """Reflow rows into one list of (Word, glue, strip_hyphen); hyphenated line
+    breaks are re-joined and tokens that touch on the page ("(" + "12.10") stay glued."""
+    items = []
+    for ri, r in enumerate(rows):
+        ws = r.words
+        for wi, w in enumerate(ws):
+            glue = " "
+            if wi < len(ws) - 1 and ws[wi + 1].x0 - w.x1 < 0.12 * max(w.h, 1):
+                glue = ""
+            if wi == len(ws) - 1 and ri < len(rows) - 1:
+                nxt = rows[ri + 1].words[0].text if rows[ri + 1].words else ""
+                if re.search(r"[A-Za-z]{2}-$", w.text) and nxt[:1].islower():
+                    glue = ""
+                    items.append((w, glue, True))     # True = strip trailing hyphen
+                    continue
+            items.append((w, glue, False))
+    return items
+
+
+# --------------------------------------------------------------------------- #
+# Text layer vs. picture layer
+# --------------------------------------------------------------------------- #
+def _dark_ink(img_bgr):
+    """Near-black, colourless pixels = typed/printed text.  Dark blue/violet stamp
+    ink, coloured artwork and pale tints are NOT matched, so erasing text never
+    damages stamps or pictures that happen to overlap it."""
+    mx = img_bgr.max(axis=2).astype(np.int16)
+    mn = img_bgr.min(axis=2).astype(np.int16)
+    return (mx < 100) & ((mx - mn) < 70), (mx - mn)
+
+
+def _big_graphic_zones(img_bgr):
+    """Mask of large coloured areas (stamp-paper banner, photos, coloured logos),
+    grown by a margin.  Small stamps/seals/signatures are deliberately not
+    included - only things big enough to be the page's 'artwork'."""
+    H, W = img_bgr.shape[:2]
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    col = ((hsv[..., 1] > 50) & (hsv[..., 2] > 100)).astype(np.uint8)
+    col = cv2.morphologyEx(col, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(col, connectivity=8)
+    zones = np.zeros((H, W), np.uint8)
+    for i in range(1, n):
+        if stats[i, cv2.CC_STAT_AREA] >= 0.01 * H * W:
+            zones[labels == i] = 1
+    if zones.any():
+        zones = cv2.dilate(zones, np.ones((161, 161), np.uint8))   # ~0.27 inch margin at 300 dpi
+    return zones > 0
+
+
+def _drop_unreadable_rows(rows: List[Row], img_bgr) -> List[Row]:
+    """Decide, line by line, whether a line is body text or part of a picture.
+
+    A line is left as picture when much of its dark ink was NOT recognised as
+    words AND it sits against large artwork (e.g. the Tamil/Devanagari line
+    printed under a stamp-paper banner), or when almost none of its ink was
+    readable at all.  Ordinary lines - even ones with a signature or seal
+    touching them - stay editable text."""
+    dark, _ = _dark_ink(img_bgr)
+    zones = _big_graphic_zones(img_bgr)
+    H, W = dark.shape
+    keep = []
+    for r in rows:
+        y0, y1 = max(int(r.y0), 0), min(int(r.y1) + 1, H)
+        x0, x1 = max(int(r.x0) - 300, 0), min(int(r.x1) + 300, W)
+        total = int(dark[y0:y1, x0:x1].sum())
+        if total < 300:
+            keep.append(r)
+            continue
+        covered = sum(int(dark[max(int(w.y0), 0):min(int(w.y1) + 1, H),
+                               max(int(w.x0), 0):min(int(w.x1) + 1, W)].sum()) for w in r.words)
+        unread = 1 - covered / total
+        near_art = bool(zones[y0:y1, max(int(r.x0), 0):min(int(r.x1), W)].any())
+        if unread > 0.75 or (unread > 0.30 and near_art):
+            continue
+        keep.append(r)
+    return keep
+
+
+def _detect_underlines(img_bgr, words: List[Word]):
+    """Find a drawn line right beneath a word.  The word is flagged `underline` (so
+    Word underlines it) and the line is erased from the picture with the text."""
+    H, W = img_bgr.shape[:2]
+    mx = img_bgr.max(axis=2).astype(np.int16)
+    spread = mx - img_bgr.min(axis=2).astype(np.int16)
+    for w in words:
+        x0, x1 = max(int(w.x0), 0), min(int(w.x1), W)
+        ya, yb = int(w.y1) + 1, min(int(w.y1 + 0.55 * w.h) + 1, H)
+        if x1 - x0 < 8 or yb - ya < 3:
+            continue
+        paper = float(np.percentile(mx[max(int(w.y0), 0):min(int(w.y1), H), x0:x1], 90))
+        band = (mx[ya:yb, x0:x1] < 0.8 * paper) & (spread[ya:yb, x0:x1] < 90)
+        if (band.mean(axis=1) >= 0.8).any():
+            w.underline = True
+
+
+def _erase_words(img_bgr, words: List[Word]):
+    """Return a copy of the page with the text pixels of `words` painted over with
+    the local paper colour.  Everything else (stamps, banners, photos, signatures,
+    logos) is left exactly as scanned.  The ink threshold adapts to each word so
+    light anti-aliased strokes disappear too (no ghost text behind the real text),
+    while strongly coloured pixels (stamp ink) are never touched."""
+    out = img_bgr.copy()
+    H, W = out.shape[:2]
+    mx_all = img_bgr.max(axis=2).astype(np.int16)
+    spread_all = mx_all - img_bgr.min(axis=2).astype(np.int16)
+    kernel = np.ones((11, 11), np.uint8)
+    for w in words:
+        x0, y0 = max(int(w.x0) - 3, 0), max(int(w.y0) - 3, 0)
+        x1, y1 = min(int(w.x1) + 4, W), min(int(w.y1) + 4 + (int(0.6 * w.h) if w.underline else 0), H)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        mx, spread = mx_all[y0:y1, x0:x1], spread_all[y0:y1, x0:x1]
+        paper_lvl = float(np.percentile(mx, 90))
+        ink = (mx < 0.80 * paper_lvl) & (spread < 90)      # clearly darker than paper, not stamp-coloured
+        if int(ink.sum()) < 5:
+            continue
+        grown = (cv2.dilate(ink.astype(np.uint8), kernel) > 0) & (spread < 90) & (mx < 0.975 * paper_lvl)
+        grown |= ink
+        patch = out[y0:y1, x0:x1]
+        paper_px = img_bgr[y0:y1, x0:x1][~grown]
+        paper = np.percentile(paper_px, 90, axis=0) if paper_px.size > 30 else 255
+        patch[grown] = paper
+    return out
+
+
+def _has_graphics(img_bgr) -> bool:
+    """Is there anything left on the page besides blank paper (banner, stamp,
+    photo, logo, signature, ruled lines ...)?"""
+    H, W = img_bgr.shape[:2]
+    m = max(int(0.02 * min(H, W)), 1)
+    inner = img_bgr[m:H - m, m:W - m]
+    hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY)
+    ink = ((gray < 190) | ((hsv[..., 1] > 45) & (hsv[..., 2] > 60))).astype(np.uint8)
+    ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return ink.mean() > 0.004
+
+
+def _encode_background(img_bgr, max_side=2600, quality=82) -> bytes:
+    h, w = img_bgr.shape[:2]
+    f = min(1.0, max_side / max(h, w))
+    if f < 1.0:
+        img_bgr = cv2.resize(img_bgr, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    return buf.tobytes()
+
+
+def _digital_background(src_doc, page_no, dpi) -> Optional[bytes]:
+    """Picture layer of a normal (text-layer) page: the page with its text removed."""
+    import pymupdf
+    tmp = pymupdf.open()
+    try:
+        tmp.insert_pdf(src_doc, from_page=page_no, to_page=page_no)
+        pg = tmp[0]
+        pg.add_redact_annot(pg.rect)
+        pg.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                            graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                            text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+        img, _ = _render(pg, min(dpi, 200))
+    except Exception:
+        return None
+    finally:
+        tmp.close()
+    return _encode_background(img) if _has_graphics(img) else None
+
+
+def _add_page_picture(section, jpg: bytes, width_pt, height_pt):
+    """Put the picture layer BEHIND the text, full-page, as a floating image in
+    the section's first-page header (so editing the body can never delete it)."""
+    import io
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls, qn
+    from docx.shared import Pt
+
+    section.different_first_page_header_footer = True
+    hdr = section.first_page_header
+    hdr.is_linked_to_previous = False
+    par = hdr.paragraphs[0]
+    par.paragraph_format.space_after = Pt(0)
+    par.paragraph_format.space_before = Pt(0)
+    par.paragraph_format.line_spacing = Pt(1)          # keep header from pushing the body down
+    run = par.add_run()
+    run.font.size = Pt(1)
+    run.add_picture(io.BytesIO(jpg), width=Pt(width_pt), height=Pt(height_pt))
+
+    inline = run._r.xpath(".//wp:inline")[0]
+    graphic = inline.xpath("./a:graphic")[0]
+    doc_pr = inline.xpath("./wp:docPr")[0]
+    cx, cy = inline.xpath("./wp:extent")[0].get("cx"), inline.xpath("./wp:extent")[0].get("cy")
+    anchor = parse_xml(
+        f'<wp:anchor {nsdecls("wp", "a", "pic")} distT="0" distB="0" distL="0" distR="0" '
+        f'simplePos="0" relativeHeight="0" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1">'
+        f'<wp:simplePos x="0" y="0"/>'
+        f'<wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>'
+        f'<wp:positionV relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionV>'
+        f'<wp:extent cx="{cx}" cy="{cy}"/>'
+        f'<wp:effectExtent l="0" t="0" r="0" b="0"/>'
+        f'<wp:wrapNone/>'
+        f'<wp:docPr id="{doc_pr.get("id")}" name="Page picture (stamps, logos, images)"/>'
+        f'<wp:cNvGraphicFramePr/></wp:anchor>')
+    anchor.append(graphic)
+    inline.getparent().replace(inline, anchor)
+
+
+# --------------------------------------------------------------------------- #
+# Public entry point
+# --------------------------------------------------------------------------- #
