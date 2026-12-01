@@ -321,3 +321,239 @@ def _ocr_page(pytesseract, img_bgr, langs):
         if _quality(alt[0]) > _quality(best[0]):
             best = alt
     return best
+
+
+def _text_layer_words(page, scale) -> List[Word]:
+    """Words (with real font size / bold / italic) from a page's own text."""
+    out = []
+    raw = page.get_text("rawdict")
+    for block in raw.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                flags, size = span.get("flags", 0), float(span.get("size", 12))
+                fname = span.get("font", "")
+                bold = bool(flags & 16) or "bold" in fname.lower()
+                italic = bool(flags & 2) or "italic" in fname.lower() or "oblique" in fname.lower()
+                font = "Arial" if re.search(r"arial|helvet|calibri|verdana|tahoma|sans", fname, re.I) else ""
+                cur, box = "", None
+
+                def flush():
+                    nonlocal cur, box
+                    if cur and box:
+                        out.append(Word(box[0] * scale, box[1] * scale, box[2] * scale,
+                                        box[3] * scale, cur, 100.0, bold, italic, size, font, exact=True))
+                    cur, box = "", None
+
+                for ch in span.get("chars", []):
+                    c = ch["c"]
+                    if c.isspace():
+                        flush()
+                        continue
+                    x0, y0, x1, y1 = ch["bbox"]
+                    cur += c
+                    box = [x0, y0, x1, y1] if box is None else [
+                        min(box[0], x0), min(box[1], y0), max(box[2], x1), max(box[3], y1)]
+                flush()
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Bold detection for scanned words (stroke thickness via distance transform)
+# --------------------------------------------------------------------------- #
+def _mark_bold(gray, words: List[Word]):
+    thr, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    ink = (gray < thr).astype(np.uint8)
+    H, W = ink.shape
+    metric = {}
+    for i, w in enumerate(words):
+        x0, y0 = max(int(w.x0), 0), max(int(w.y0), 0)
+        x1, y1 = min(int(w.x1), W), min(int(w.y1), H)
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            continue
+        crop = ink[y0:y1, x0:x1]
+        if int(crop.sum()) < 40:
+            continue
+        dist = cv2.distanceTransform(crop, cv2.DIST_L2, 3)
+        metric[i] = float(dist[crop > 0].mean())
+    reliable = [m for i, m in metric.items() if words[i].conf >= 70 and len(words[i].text) >= 2]
+    if len(reliable) < 8:
+        return
+    baseline = float(np.percentile(reliable, 25))       # "regular" stroke weight
+    for i, m in metric.items():
+        words[i].bold = m >= baseline * 1.17
+
+
+def _refine_outlier_heights(gray, words: List[Word]):
+    """Tesseract boxes that touch neighbouring scribble/script come out far too
+    tall.  For those, re-measure height from where the ink really is."""
+    hs = [w.h for w in words if w.conf >= 70]
+    if len(hs) < 8:
+        return
+    med = statistics.median(hs)
+    thr, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    H, W = gray.shape
+    for w in words:
+        if w.h <= 1.35 * med:
+            continue
+        x0, x1 = max(int(w.x0), 0), min(int(w.x1), W)
+        y0, y1 = max(int(w.y0), 0), min(int(w.y1), H)
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            continue
+        proj = (gray[y0:y1, x0:x1] < thr).sum(axis=1).astype(float)
+        if proj.max() <= 0:
+            continue
+        rows_ = np.where(proj >= 0.25 * proj.max())[0]
+        if rows_.size:
+            refined = float(rows_[-1] - rows_[0] + 1)
+            w.gh = max(refined, med)      # never shrink below a normal glyph height
+
+
+_FONTS = {}
+
+
+def _estimate_sizes_from_widths(words: List[Word], scale: float):
+    """Pick the Times-New-Roman point size at which each word would be as wide
+    as it is on the scan.  Width (unlike glyph height) is immune to stray marks
+    and to justified spacing, and makes Word wrap lines where the original did."""
+    import pymupdf
+    if not _FONTS:
+        _FONTS["r"], _FONTS["b"] = pymupdf.Font("tiro"), pymupdf.Font("tibo")
+    for w in words:
+        if w.conf < 85 or len(w.text) < 4 or not all(ord(c) < 0x250 for c in w.text):
+            continue
+        try:
+            unit = _FONTS["b" if w.bold else "r"].text_length(w.text, fontsize=1)
+        except Exception:
+            continue
+        if unit > 0:
+            w.size_pt = (w.x1 - w.x0) / scale / unit
+
+
+def _smooth_bold(row_words: List[Word]):
+    """Short tokens ("M.", "of") sandwiched between bold words are bold too."""
+    for i in range(1, len(row_words) - 1):
+        w = row_words[i]
+        if (not w.bold and len(w.text) <= 3
+                and row_words[i - 1].bold and row_words[i + 1].bold):
+            w.bold = True
+
+
+# --------------------------------------------------------------------------- #
+# Words -> rows
+# --------------------------------------------------------------------------- #
+def _clean_scan_words(words: List[Word], img_bgr=None, gray=None,
+                      drop_stamps: bool = True) -> List[Word]:
+    keep = []
+    hs = [w.h for w in words if w.conf >= 70]
+    med_h = statistics.median(hs) if hs else 0
+    for w in words:
+        alnum = any(c.isalnum() for c in w.text)
+        if w.conf < 55 or (not alnum and w.conf < 85):
+            continue
+        if alnum and med_h and w.h < 0.4 * med_h:        # stray dots / specks
+            continue
+        keep.append(w)
+    return _drop_stamp_ink(keep, img_bgr, gray) if drop_stamps else keep
+
+
+def _drop_stamp_ink(words: List[Word], img_bgr, gray) -> List[Word]:
+    """Rubber stamps, seals and pen signatures are usually vivid blue/violet/red,
+    while typed body text is near-black.  If most of the page is dark text, drop
+    the vividly coloured words (they only ever OCR as garbage)."""
+    if img_bgr is None or gray is None or not words:
+        return words
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    if (hsv[..., 1] > 60).mean() <= 0.03:                 # not a colour scan
+        return words
+    thr, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    H, W = gray.shape
+    vivid = {}
+    for i, w in enumerate(words):
+        x0, y0 = max(int(w.x0), 0), max(int(w.y0), 0)
+        x1, y1 = min(int(w.x1), W), min(int(w.y1), H)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        ink = gray[y0:y1, x0:x1] < thr
+        if int(ink.sum()) < 30:
+            continue
+        s_med = float(np.median(hsv[y0:y1, x0:x1, 1][ink]))
+        v_med = float(np.median(hsv[y0:y1, x0:x1, 2][ink]))
+        vivid[i] = s_med >= 150 and v_med >= 55
+    if len(vivid) < 8 or sum(vivid.values()) > 0.4 * len(vivid):
+        return words              # mostly coloured text (e.g. a brochure): keep it all
+    return [w for i, w in enumerate(words) if not vivid.get(i, False)]
+
+
+def _build_rows(words: List[Word], scanned: bool) -> List[Row]:
+    if not words:
+        return []
+    med_h = statistics.median(w.h for w in words)
+    tol = 0.7 * med_h
+    seg_gap = 3.2 * med_h
+    conf_floor = 60.0
+    if scanned:
+        # adapt to scan quality: clean scans can be strict, poor ones must be lenient
+        conf_floor = max(55.0, min(72.0, 0.8 * statistics.median(w.conf for w in words)))
+
+    rows_words, cur, cur_yc = [], [], 0.0
+    for w in sorted(words, key=lambda w: w.yc):
+        if cur and w.yc - cur_yc > tol:
+            rows_words.append(cur)
+            cur = []
+        cur.append(w)
+        cur_yc = sum(x.yc for x in cur) / len(cur)
+    if cur:
+        rows_words.append(cur)
+
+    rows = []
+    for rw in rows_words:
+        rw.sort(key=lambda w: w.x0)
+        # row-level noise filter for scans: drop low-confidence / tiny junk lines
+        if scanned:
+            mean_conf = sum(w.conf for w in rw) / len(rw)
+            alnum = sum(c.isalnum() for w in rw for c in w.text)
+            if mean_conf < conf_floor or alnum < 2:
+                continue
+        _smooth_bold(rw)
+        segs, seg, reach = [], [rw[0]], rw[0].x1
+        for b in rw[1:]:
+            if b.x0 - reach > seg_gap:
+                segs.append(seg)
+                seg = []
+            seg.append(b)
+            reach = max(reach, b.x1)
+        segs.append(seg)
+        if scanned and len(segs) > 1:
+            # a lone short, not-very-confident fragment far from the text is
+            # almost always stamp/seal debris ("ar", "i", "7") - not a column
+            segs = [sg for sg in segs
+                    if not (len(sg) == 1 and sum(c.isalnum() for c in sg[0].text) <= 3
+                            and sg[0].conf < 92)] or segs
+            rw = [w for sg in segs for w in sg]
+
+        hs = sorted(w.hh for w in rw)
+        m = statistics.median(hs)
+        hs = [h for h in hs if h <= 1.6 * m] or hs
+        sizes = [w.size_pt for w in rw if w.size_pt]
+        if scanned and sizes:
+            m_s = statistics.median(sizes)
+            sizes = [v for v in sizes if 0.8 * m_s <= v <= 1.25 * m_s]
+        r = Row(
+            segments=segs,
+            x0=min(w.x0 for w in rw), x1=max(w.x1 for w in rw),
+            y0=min(w.y0 for w in rw), y1=max(w.y1 for w in rw),
+            yc=statistics.median(w.yc for w in rw),
+            h=float(np.percentile(hs, 40)),
+            size_pt=statistics.median(sizes) if sizes else None,
+        )
+        rows.append(r)
+    rows.sort(key=lambda r: r.yc)
+    return rows
+
+
+# --------------------------------------------------------------------------- #
+# Rows -> paragraphs
+# --------------------------------------------------------------------------- #
+@dataclass
