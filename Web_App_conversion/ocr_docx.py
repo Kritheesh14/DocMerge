@@ -861,3 +861,243 @@ def _add_page_picture(section, jpg: bytes, width_pt, height_pt):
 # --------------------------------------------------------------------------- #
 # Public entry point
 # --------------------------------------------------------------------------- #
+def analyse_pdf(pdf_path, dpi=300, skip_stamps=None):
+    """Phases 1+2, shared by the Word and PowerPoint builders.
+
+    Reads every page (OCR for scans, the text layer for normal pages), works out
+    rows, bold/underline, font sizes and the picture layer.  Returns
+    (pages, body_pt, make_size_of)."""
+    if skip_stamps is None:
+        skip_stamps = os.environ.get("DOCMERGE_KEEP_STAMPS", "0") != "1"
+    import pymupdf
+
+    src = pymupdf.open(pdf_path)
+    pages: List[PageData] = []
+    try:
+        if src.page_count == 0:
+            raise ValueError("The PDF has no pages.")
+        ocr = None  # created lazily, only if a scanned page exists
+
+        # ---------------- phase 1: get words + rows for every page ----------
+        mixed_doc = any(page_is_scanned(p) for p in src)
+        for page in src:
+            scanned = page_is_scanned(page)
+            img, scale = _render(page, dpi)
+            pd = PageData(page.rect.width, page.rect.height, scale, scanned=scanned)
+            if scanned:
+                if ocr is None:
+                    ocr = _get_tesseract()
+                pyt, langs = ocr
+                words, img, gray = _ocr_page(pyt, img, langs)
+                words = _clean_scan_words(words, img, gray, skip_stamps)
+                _refine_outlier_heights(gray, words)
+                _mark_bold(gray, words)
+                _estimate_sizes_from_widths(words, scale)
+                if gray.shape[1] != int(round(pd.width_pt * scale)):   # rotated by orientation fix
+                    pd.width_pt, pd.height_pt = gray.shape[1] / scale, gray.shape[0] / scale
+                pd.rows = _drop_unreadable_rows(_build_rows(words, True), img)
+                kept = [w for r in pd.rows for w in r.words]
+                _detect_underlines(img, kept)
+                # picture layer = the scan with ONLY the converted text erased
+                residue = _erase_words(img, kept)
+                if _has_graphics(residue):
+                    pd.background = _encode_background(residue)
+                if not pd.rows and not pd.background:
+                    pd.note = "[No text could be recognised on this page]"
+            else:
+                words = _text_layer_words(page, scale)
+                pd.rows = _build_rows(words, False)
+                if mixed_doc:
+                    pd.background = _digital_background(src, page.number, dpi)
+            pages.append(pd)
+    finally:
+        src.close()
+
+    # ---------------- phase 2: document-wide font calibration --------------
+    # Row sizes come from word widths (scans) or the PDF itself (text pages).
+    # Snap rows close to the body size onto it so the document stays tidy.
+    all_sizes = [r.size_pt for p in pages for r in p.rows if r.size_pt and not r.tabbed]
+    body_pt = round(2 * statistics.median(all_sizes)) / 2 if all_sizes else 12.0
+    body_pt = min(max(body_pt, 8.0), 16.0)
+    scan_hs = [r.h for p in pages if p.scanned for r in p.rows if not r.tabbed]
+    body_h = statistics.median(scan_hs) if scan_hs else None
+
+    def make_size_of(p: PageData):
+        def size_of(r: Row):
+            if r.size_pt:
+                v = round(2 * r.size_pt) / 2
+                return body_pt if abs(v - body_pt) <= 0.10 * body_pt else min(max(v, 6.0), 72.0)
+            if body_h and p.scanned:                      # fall back to glyph height
+                ratio = r.h / body_h
+                if abs(ratio - 1) < 0.12:
+                    return body_pt
+                return min(max(round(2 * body_pt * ratio) / 2, 6.0), 48.0)
+            return body_pt
+        return size_of
+
+    return pages, body_pt, make_size_of
+
+
+def pdf_to_docx_ocr(pdf_path, output_path, dpi=300, font="Times New Roman",
+                    skip_stamps=None):
+    """Convert a (partly) scanned PDF to a Word file with real, editable text.
+
+    skip_stamps: ignore vividly coloured ink (rubber stamps, seals, pen
+        signatures) when the rest of the page is dark text.  Default True;
+        set the environment variable DOCMERGE_KEEP_STAMPS=1 to turn it off.
+    """
+    if skip_stamps is None:
+        skip_stamps = os.environ.get("DOCMERGE_KEEP_STAMPS", "0") != "1"
+    import pymupdf
+    from docx import Document
+    from docx.enum.section import WD_SECTION
+    from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
+    from docx.oxml.ns import qn
+    from docx.shared import Pt, Emu
+
+    pages, body_pt, make_size_of = analyse_pdf(pdf_path, dpi, skip_stamps)
+
+    # ---------------- phase 3: write the Word file -------------------------
+    doc = Document()
+    for z in doc.settings.element.findall(qn("w:zoom")):   # python-docx template quirk
+        if z.get(qn("w:percent")) is None:
+            z.set(qn("w:percent"), "100")
+    normal = doc.styles["Normal"]
+    normal.font.name = font
+    normal.font.size = Pt(body_pt)
+    normal.element.rPr.rFonts.set(qn("w:eastAsia"), font)
+    normal.paragraph_format.space_after = Pt(0)
+    normal.paragraph_format.space_before = Pt(0)
+    normal.paragraph_format.widow_control = False
+
+    align_map = {"left": WD_ALIGN_PARAGRAPH.LEFT, "center": WD_ALIGN_PARAGRAPH.CENTER,
+                 "right": WD_ALIGN_PARAGRAPH.RIGHT, "justify": WD_ALIGN_PARAGRAPH.JUSTIFY}
+
+    def px2pt(v, pg):
+        return v / pg.scale
+
+    for pi, pg in enumerate(pages):
+        section = doc.sections[0] if pi == 0 else doc.add_section(WD_SECTION.NEW_PAGE)
+        section.page_width, section.page_height = Pt(pg.width_pt), Pt(pg.height_pt)
+        W_px = pg.width_pt * pg.scale
+        rows = pg.rows
+        if pg.background:
+            _add_page_picture(section, pg.background, pg.width_pt, pg.height_pt)
+        else:
+            # Pages without a picture get their own EMPTY first-page header.  Word
+            # otherwise lets a section inherit the previous section's header, so a
+            # logo from page 1 could show up on later pages (especially after the
+            # document is merged with others).
+            section.different_first_page_header_footer = True
+            section.first_page_header.is_linked_to_previous = False
+
+        if not rows:
+            for m in ("left_margin", "right_margin", "top_margin", "bottom_margin"):
+                setattr(section, m, Pt(54))
+            if pg.note:
+                para = doc.add_paragraph()
+                run = para.add_run(pg.note)
+                run.italic = True
+            else:
+                doc.add_paragraph()
+            continue
+
+        left, right = _page_geometry(rows, W_px)
+        _classify_rows(rows, W_px, left, right)
+        size_of = make_size_of(pg)
+
+        # typical line pitch inside a paragraph (px)
+        ref_h = statistics.median(r.h for r in rows)
+        diffs = [b.yc - a.yc for a, b in zip(rows, rows[1:])
+                 if not a.tabbed and not b.tabbed and a.cls == b.cls
+                 and 1.0 * ref_h < b.yc - a.yc < 4.0 * ref_h]
+        if diffs:
+            low = float(np.percentile(diffs, 20))
+            tight = [d for d in diffs if d <= 1.2 * low]    # line-to-line, not para-to-para
+            pitch_px = float(statistics.median(tight))
+        else:
+            pitch_px = 1.45 * ref_h
+        pitch_pt = px2pt(pitch_px, pg)
+
+        paras = _build_paragraphs(rows, W_px, left, right, size_of, pitch_px, pg.scale)
+
+        # line spacing as a Word "multiple" (single spacing ~= 1.15 x font size)
+        body_here = statistics.median(p.size_pt for p in paras)
+        mult = pitch_pt / (1.15 * body_here)
+        mult = 1.0 if mult < 1.07 else min(round(mult * 20) / 20, 3.0)
+
+        # margins
+        lm = max(px2pt(left, pg), 18.0)
+        rm = max(pg.width_pt - px2pt(right, pg), 18.0)
+        lm, rm = min(lm, pg.width_pt * 0.3), min(rm, pg.width_pt * 0.3)
+        section.left_margin, section.right_margin = Pt(lm), Pt(rm)
+        first_lh = (mult if len(paras[0].rows) > 1 else 1.0) * 1.15 * paras[0].size_pt
+        section.top_margin = Pt(max(px2pt(rows[0].yc, pg) - 0.6 * first_lh, 18.0))
+        section.bottom_margin = Pt(28)
+        section.header_distance = Pt(12)
+        section.footer_distance = Pt(12)
+
+        prev_yc = None
+        for p in paras:
+            first = p.rows[0]
+            par = doc.add_paragraph()
+            pf = par.paragraph_format
+            pf.alignment = align_map[p.align]
+            pf.left_indent = Pt(px2pt(p.left_indent, pg)) if p.left_indent else None
+            if p.first_indent:
+                pf.first_line_indent = Pt(px2pt(p.first_indent, pg))
+            multi = len(p.rows) > 1
+            p_mult = mult if (multi or p.size_pt <= body_here * 1.1) else 1.0
+            pf.line_spacing = p_mult
+            lh_pt = p_mult * 1.15 * p.size_pt
+            if prev_yc is not None:
+                gap_pt = px2pt(first.yc - prev_yc, pg)
+                pf.space_before = Pt(max(0.0, round(gap_pt - lh_pt, 1)))
+            prev_yc = p.rows[-1].yc
+
+            def add_run(text, w):
+                if not text:
+                    return None
+                run = par.add_run(text)
+                run.bold = True if w.bold else None
+                run.italic = True if w.italic else None
+                run.underline = True if w.underline else None
+                sz = round(2 * w.size_pt) / 2 if (w.exact and w.size_pt) else p.size_pt
+                if abs(sz - normal.font.size.pt) > 0.01:
+                    run.font.size = Pt(sz)
+                if w.font:
+                    run.font.name = w.font
+                    run._element.rPr.rFonts.set(qn("w:eastAsia"), w.font)
+                return run
+
+            if first.tabbed:                       # e.g. LESSOR ......... LESSEE
+                for seg in first.segments:
+                    pf.tab_stops.add_tab_stop(Pt(max(px2pt(seg[0].x0 - left, pg), 1.0)),
+                                              WD_TAB_ALIGNMENT.LEFT)
+                for si, seg in enumerate(first.segments):
+                    if si > 0 or seg[0].x0 - left > 0.02 * W_px:
+                        par.add_run("\t")
+                    for wi, w in enumerate(seg):
+                        touching = wi < len(seg) - 1 and seg[wi + 1].x0 - w.x1 < 0.12 * max(w.h, 1)
+                        add_run(w.text + (" " if wi < len(seg) - 1 and not touching else ""), w)
+            else:
+                items = _join_row_texts(p.rows)
+                # merge neighbouring words that share the same formatting into runs
+                buf, buf_w = "", None
+                for w, glue, strip_hyph in items:
+                    txt = w.text[:-1] if strip_hyph else w.text
+                    key = (w.bold, w.italic, w.font, w.size_pt, w.underline)
+                    if buf_w is not None and key != (buf_w.bold, buf_w.italic, buf_w.font, buf_w.size_pt, buf_w.underline):
+                        add_run(buf, buf_w)
+                        buf = ""
+                    buf_w = w if buf == "" else buf_w
+                    buf += txt + glue
+                add_run(buf.rstrip(), buf_w) if buf_w is not None else None
+
+    doc.save(output_path)
+    return output_path
+
+
+# --------------------------------------------------------------------------- #
+# PowerPoint output
+# --------------------------------------------------------------------------- #
