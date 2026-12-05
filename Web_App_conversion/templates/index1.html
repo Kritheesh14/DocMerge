@@ -640,6 +640,59 @@
       user-select: none;
     }
 
+    .tool-tabs {
+      display: flex;
+      gap: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px;
+      margin-bottom: 18px;
+      width: fit-content;
+    }
+    .tool-tab {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: .68rem;
+      letter-spacing: .1em;
+      text-transform: uppercase;
+      padding: 8px 18px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background .2s, color .2s;
+    }
+    .tool-tab:hover { color: var(--text); }
+    .tool-tab.active {
+      background: var(--amber);
+      color: #f5ece6;
+    }
+
+    .convert-btn-row { display: flex; gap: 10px; }
+    .convert-btn {
+      flex: 1;
+      padding: 16px 10px;
+      border: none;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: .72rem;
+      font-weight: 500;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+      cursor: pointer;
+      background: var(--card);
+      border: 1px solid var(--border2);
+      color: var(--text);
+      transition: background .2s, border-color .2s, transform .1s;
+    }
+    .convert-btn:disabled { opacity: .35; cursor: not-allowed; }
+    #convert-word-btn:not(:disabled):hover { border-color: var(--amber-lt); color: var(--amber-lt); transform: translateY(-1px); }
+    #convert-ppt-btn:not(:disabled):hover  { border-color: var(--ppt-clr);  color: var(--ppt-clr);  transform: translateY(-1px); }
+    .convert-btn:not(:disabled):active { transform: translateY(0); }
+
+    #convert-file-row { margin-bottom: 18px; }
+
     .merge-row { display: flex; }
     #merge-btn {
       flex: 1;
@@ -843,6 +896,26 @@
         <div class="cap-desc">Blend PDF and PPTX files freely. Presentations are auto-converted before merging.</div>
       </div>
 
+      <div class="cap-cell">
+        <svg class="cap-icon" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M6 4h14l6 6v18H6V4z" stroke="var(--pdf-clr)" stroke-width="1.2" stroke-linejoin="round"/>
+          <path d="M20 4v6h6" stroke="var(--pdf-clr)" stroke-width="1.2" stroke-linejoin="round"/>
+          <path d="M17 22l6 0M20 19v6" stroke="var(--amber-lt)" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+        <div class="cap-title">PDF &rarr; Word</div>
+        <div class="cap-desc">Turn a PDF into an editable .docx document, with text and layout reconstructed.</div>
+      </div>
+
+      <div class="cap-cell">
+        <svg class="cap-icon" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M6 4h14l6 6v18H6V4z" stroke="var(--pdf-clr)" stroke-width="1.2" stroke-linejoin="round"/>
+          <path d="M20 4v6h6" stroke="var(--pdf-clr)" stroke-width="1.2" stroke-linejoin="round"/>
+          <path d="M17 22l6 0M20 19v6" stroke="var(--ppt-clr)" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+        <div class="cap-title">PDF &rarr; PowerPoint</div>
+        <div class="cap-desc">Rebuild each page as an editable slide with real, repositionable text boxes.</div>
+      </div>
+
     </div>
 
     <div class="welcome-cta-row">
@@ -907,13 +980,12 @@
           <div class="app-logo-sub">PDF &middot; PPTX &middot; Merge everything</div>
         </div>
       </div>
-      <div class="counter"><span id="count">0</span> / 20 files</div>
+      <div class="counter" id="merge-counter"><span id="count">0</span> / 20 files</div>
     </div>
 
-    <div class="legend">
-      <span><span class="legend-dot" style="background:var(--pdf-clr)"></span>PDF</span>
-      <span><span class="legend-dot" style="background:var(--ppt-clr)"></span>PPTX / PPT</span>
-      <span style="margin-left:auto; font-size: 0.6rem;">Drag rows to reorder</span>
+    <div class="tool-tabs">
+      <button class="tool-tab active" id="tab-merge" onclick="switchTool('merge')">Merge</button>
+      <button class="tool-tab" id="tab-convert" onclick="switchTool('convert')">Convert</button>
     </div>
 
     <div class="drop-zone" id="drop-zone">
