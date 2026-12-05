@@ -243,11 +243,11 @@ def convert(kind):
         sources = []  # (path, display stem, original filename)
         f = request.files.get("file")
         if f:
-            if not f.filename or Path(f.filename).suffix.lower() != ".pdf":
-                return jsonify({"error": "Please provide a PDF file."}), 400
-            src = os.path.join(tmpdir, "input.pdf")
+            if not f.filename or not allowed(f.filename):
+                return jsonify({"error": "Please provide a PDF, PowerPoint or Word file."}), 400
+            src = os.path.join(tmpdir, "input" + Path(f.filename).suffix.lower())
             f.save(src)
-            sources.append((src, Path(f.filename).stem))
+            sources.append((src, Path(f.filename).stem, f.filename))
         else:
             sid = session.get("sid")
             order_file = session_dir(sid) / "order.txt" if sid else None
@@ -256,20 +256,26 @@ def convert(kind):
             mapping = dict(line.split("|||", 1) for line in order_file.read_text().splitlines() if "|||" in line)
             for fid in (request.get_json(silent=True) or {}).get("ids", []):
                 orig = mapping.get(fid)
-                if orig and Path(orig).suffix.lower() == ".pdf":
-                    sources.append((str(session_dir(sid) / fid), Path(orig).stem))
+                if orig and allowed(orig):
+                    sources.append((str(session_dir(sid) / fid), Path(orig).stem, orig))
+
+        sources = [s_ for s_ in sources if kind_of(s_[2]) != skip_kind]   # already in target format
         if not sources:
-            return jsonify({"error": "No PDF files to convert."}), 400
+            return jsonify({"error": "Nothing to convert: those files are already in that format."}), 400
 
         results, used = [], set()
-        for i, (src, stem) in enumerate(sources):
+        for i, (src, stem, orig) in enumerate(sources):
             name, n = f"{stem}{ext}", 2
             while name in used:
                 name, n = f"{stem} ({n}){ext}", n + 1
             used.add(name)
             out = os.path.join(tmpdir, f"out_{i}{ext}")
             try:
-                fn(src, out)
+                if kind == "pdf":                      # Word / PowerPoint -> PDF
+                    shutil.copyfile(office_to_pdf(src, tmpdir), out)
+                else:
+                    pdf = src if kind_of(orig) == "pdf" else office_to_pdf(src, tmpdir)
+                    fn(pdf, out)
             except Exception as e:
                 return jsonify({"error": f"Conversion failed for {stem}.pdf: {e}"}), 500
             results.append((out, name))
