@@ -277,7 +277,7 @@ def convert(kind):
                     pdf = src if kind_of(orig) == "pdf" else office_to_pdf(src, tmpdir)
                     fn(pdf, out)
             except Exception as e:
-                return jsonify({"error": f"Conversion failed for {stem}.pdf: {e}"}), 500
+                return jsonify({"error": f"Conversion failed for {orig}: {e}"}), 500
             results.append((out, name))
 
         if len(results) == 1:
@@ -295,8 +295,19 @@ def convert(kind):
 
 
 def pdf_to_docx(pdf_path, output_path):
-    """Convert a PDF into an editable Word document, preserving layout
-    (text, tables, and images) as closely as pdf2docx can reconstruct it."""
+    """Convert a PDF into an editable Word document.
+
+    * Normal PDFs (real text) -> pdf2docx, which preserves layout, tables, images.
+    * Scanned PDFs (pages that are only pictures, or a picture with a hidden
+      OCR layer) -> OCR via ocr_docx.py, so the text comes out as real,
+      editable Word paragraphs instead of one big image.  Mixed PDFs are handled
+      page by page.
+    """
+    from ocr_docx import pdf_has_scanned_pages, pdf_to_docx_ocr
+
+    if pdf_has_scanned_pages(pdf_path):
+        return pdf_to_docx_ocr(pdf_path, output_path)
+
     from pdf2docx import Converter
 
     cv = Converter(pdf_path)
@@ -312,6 +323,13 @@ def pdf_to_pptx(pdf_path, output_path):
     rebuilt as real, editable text boxes positioned to match the original
     layout (best-effort — not a pixel-perfect image copy), and any raster
     images on the page are placed at their original position and size."""
+    # Scanned pages (a picture with no real text, or a hidden OCR layer) go through
+    # the OCR engine: real, editable text boxes over the page's picture layer
+    # (stamps, logos, photos).  Normal PDFs keep using the exact-position path below.
+    from ocr_docx import pdf_has_scanned_pages, pdf_to_pptx_ocr
+    if pdf_has_scanned_pages(pdf_path):
+        return pdf_to_pptx_ocr(pdf_path, output_path)
+
     import pymupdf
     from pptx import Presentation
     from pptx.util import Emu, Pt
@@ -414,6 +432,15 @@ def merge_pdfs(paths):
 def merge_pptx(paths):
     import copy
     from pptx import Presentation
+    tmp = tempfile.mkdtemp(prefix="pptx_")
+    try:
+        paths = [ensure_modern(p, tmp) for p in paths]
+        return _merge_pptx_modern(paths, copy, Presentation)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _merge_pptx_modern(paths, copy, Presentation):
     base = Presentation(paths[0])
     for p in paths[1:]:
         src = Presentation(p)
@@ -464,5 +491,169 @@ def pptx_to_pdf(pptx_path, out_dir):
     return output_pdf_path
 
 
+def docx_to_pdf(docx_path, out_dir):
+    """Word (.docx/.doc) -> PDF using the installed Microsoft Word (Windows)."""
+    import win32com.client
+    import pythoncom
+
+    pythoncom.CoInitialize()
+    abs_in = os.path.abspath(docx_path)
+    out_pdf = os.path.abspath(os.path.join(out_dir, Path(docx_path).stem + ".pdf"))
+    word = doc = None
+    try:
+        word = win32com.client.DispatchEx("Word.Application")
+        word.Visible = False
+        word.DisplayAlerts = 0
+        doc = word.Documents.Open(abs_in, ReadOnly=True, AddToRecentFiles=False, Visible=False)
+        doc.SaveAs2(out_pdf, FileFormat=17)          # 17 = wdFormatPDF
+    except Exception as e:
+        raise RuntimeError(f"Native Windows Word conversion failed: {e}")
+    finally:
+        if doc:
+            doc.Close(False)
+        if word:
+            word.Quit(False)
+        pythoncom.CoUninitialize()
+    if not os.path.exists(out_pdf):
+        raise FileNotFoundError("Word finished, but the output PDF is missing.")
+    return out_pdf
+
+
+def _soffice_path():
+    for name in ("soffice", "libreoffice"):
+        p = shutil.which(name)
+        if p:
+            return p
+    for p in (r"C:\Program Files\LibreOffice\program\soffice.exe",
+              r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+              "/Applications/LibreOffice.app/Contents/MacOS/soffice"):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def libreoffice_convert(src, out_dir, fmt):
+    """Convert with LibreOffice (headless).  fmt: 'pdf' | 'docx' | 'pptx'."""
+    exe = _soffice_path()
+    if not exe:
+        raise RuntimeError("LibreOffice was not found")
+    profile = tempfile.mkdtemp(prefix="lo_profile_")        # private profile: no lock clashes
+    try:
+        subprocess.run([exe, "--headless", "--norestore", f"-env:UserInstallation={Path(profile).as_uri()}",
+                        "--convert-to", fmt, "--outdir", out_dir, os.path.abspath(src)],
+                       check=True, capture_output=True, timeout=300)
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"LibreOffice failed: {e.stderr.decode(errors='ignore')[:200]}")
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+    out = os.path.join(out_dir, Path(src).stem + "." + fmt)
+    if not os.path.exists(out):
+        raise FileNotFoundError("LibreOffice finished, but produced no output file.")
+    return out
+
+
+def office_to_pdf(path, out_dir):
+    """Any PowerPoint or Word file -> PDF.  Uses Microsoft Office when it's
+    installed (best fidelity); otherwise falls back to LibreOffice."""
+    com = docx_to_pdf if kind_of(path) == "word" else pptx_to_pdf
+    try:
+        return com(path, out_dir)
+    except Exception as com_err:
+        try:
+            return libreoffice_convert(path, out_dir, "pdf")
+        except Exception as lo_err:
+            raise RuntimeError(
+                f"Couldn't convert {Path(path).name.split('_', 1)[-1]} to PDF. This needs Microsoft "
+                f"Office (Windows) or LibreOffice installed. ({com_err}; fallback: {lo_err})")
+
+
+def ensure_modern(path, out_dir):
+    """Legacy .doc / .ppt -> .docx / .pptx (python-docx and python-pptx can't read
+    the old binary formats).  Modern files are returned untouched."""
+    ext = Path(path).suffix.lower()
+    if ext not in (".doc", ".ppt"):
+        return path
+    fmt = "docx" if ext == ".doc" else "pptx"
+    try:
+        return libreoffice_convert(path, out_dir, fmt)
+    except Exception as lo_err:
+        # try the installed Microsoft Office instead
+        import win32com.client
+        import pythoncom
+        pythoncom.CoInitialize()
+        out = os.path.abspath(os.path.join(out_dir, Path(path).stem + "." + fmt))
+        app_ = obj = None
+        try:
+            if fmt == "docx":
+                app_ = win32com.client.DispatchEx("Word.Application"); app_.Visible = False
+                obj = app_.Documents.Open(os.path.abspath(path), ReadOnly=True)
+                obj.SaveAs2(out, FileFormat=16)           # wdFormatXMLDocument
+            else:
+                app_ = win32com.client.DispatchEx("PowerPoint.Application")
+                obj = app_.Presentations.Open(os.path.abspath(path), WithWindow=False)
+                obj.SaveAs(out, 24)                       # ppSaveAsOpenXMLPresentation
+            return out
+        except Exception as com_err:
+            raise RuntimeError(f"Couldn't open the legacy {ext} file ({lo_err}; {com_err}). "
+                               f"Save it as {'.docx' if fmt == 'docx' else '.pptx'} and try again.")
+        finally:
+            if obj:
+                obj.Close(*([False] if fmt == "docx" else []))
+            if app_:
+                app_.Quit()
+            pythoncom.CoUninitialize()
+
+
+def merge_docx(paths):
+    """Append Word documents one after another (each starts on a new page).
+    Styles, images, numbering and headers/footers are carried across."""
+    from docx import Document
+    from docxcompose.composer import Composer
+
+    tmp = tempfile.mkdtemp(prefix="docx_")
+    try:
+        docs = [ensure_modern(p, tmp) for p in paths]
+        master = Document(docs[0])
+        composer = Composer(master)
+        for p in docs[1:]:
+            master.add_page_break()
+            composer.append(Document(p))
+        out = tempfile.NamedTemporaryFile(suffix=".docx", delete=False)
+        out.close()
+        composer.save(out.name)
+        return out.name
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+BUILD = "dusk-glass + neural-noise"
+
+
+@app.route("/__build")
+def build_info():
+    """Open /__build in the browser to see which copy of the app is answering."""
+    return jsonify({"build": BUILD, "folder": str(Path(__file__).resolve().parent)})
+
+
+def _free_port(start):
+    """First port from `start` that nothing is listening on (a stale server on 5000
+    would otherwise keep answering with the old UI, with no error shown)."""
+    for p in range(start, start + 20):
+        with socket.socket() as s:
+            s.settimeout(0.3)
+            if s.connect_ex(("127.0.0.1", p)) != 0:
+                return p
+    return start
+
+
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    if os.environ.get("WERKZEUG_RUN_MAIN") != "true":  # runs once, not again in the reloader child
+        want = int(os.environ.get("PORT", 5000))
+        port = _free_port(want)
+        os.environ["PORT"] = str(port)
+        print("\n  Merge Studio build: " + BUILD)
+        print("  Serving from:       " + str(Path(__file__).resolve().parent))
+        if port != want:
+            print(f"  Port {want} is already taken (an older copy may still be running).")
+        print(f"  Open:               http://localhost:{port}\n")
+    app.run(debug=True, port=int(os.environ["PORT"]))
