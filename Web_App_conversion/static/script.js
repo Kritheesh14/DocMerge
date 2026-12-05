@@ -23,12 +23,14 @@ const mk = (n, at = {}, p) => { const e = document.createElementNS(NS, n); for (
 
 const OPS = [
   { op: 'merge', label: 'Merge', sub: 'combine files', a: [148, 212], kids: [
-    { op: 'merge:pdf',   label: 'PDF',   sub: '.pdf',  a: [128, 160], c: '#EE7C53' },
-    { op: 'merge:pptx',  label: 'PPT',   sub: '.pptx', a: [164, 196], c: '#b37fa0' },
-    { op: 'merge:mixed', label: 'Mixed', sub: '.pdf',  a: [200, 232], c: '#c49a27' } ] },
-  { op: 'convert', label: 'Convert', sub: 'from PDF', a: [-32, 32], kids: [
-    { op: 'convert:word', label: 'Word',       sub: '.docx', a: [2, 34],   c: '#b9926b' },
-    { op: 'convert:ppt',  label: 'PowerPoint', sub: '.pptx', a: [-34, -2], c: '#b37fa0' } ] }
+    { op: 'merge:pdf',   label: 'PDF',   sub: '.pdf',  a: [128, 152], c: '#EE7C53' },
+    { op: 'merge:pptx',  label: 'PPT',   sub: '.pptx', a: [155, 179], c: '#b37fa0' },
+    { op: 'merge:docx',  label: 'Word',  sub: '.docx', a: [181, 205], c: '#b9926b' },
+    { op: 'merge:mixed', label: 'Mixed', sub: '.pdf',  a: [208, 232], c: '#c49a27' } ] },
+  { op: 'convert', label: 'Convert', sub: 'any format', a: [-32, 32], kids: [
+    { op: 'convert:word', label: 'Word',       sub: '.docx', a: [20, 52],   c: '#b9926b' },
+    { op: 'convert:ppt',  label: 'PowerPoint', sub: '.pptx', a: [-16, 16],  c: '#b37fa0' },
+    { op: 'convert:pdf',  label: 'PDF',        sub: '.pdf',  a: [-52, -20], c: '#EE7C53' } ] }
 ];
 
 const ICONS = {
@@ -37,6 +39,8 @@ const ICONS = {
   'merge:pdf': '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/>',
   'merge:pptx': '<path d="M2 3h20"/><path d="M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3"/><path d="m7 21 5-5 5 5"/><path d="m10.5 6.5 4 2.5-4 2.5z"/>',
   'merge:mixed': '<path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>',
+  'merge:docx': '<rect x="3" y="3" width="18" height="18" rx="3.5"/><path d="m7 8.5 1.8 7 3.2-5.2 3.2 5.2 1.8-7"/>',
+  'convert:pdf': '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/>',
   'convert:word': '<rect x="3" y="3" width="18" height="18" rx="3.5"/><path d="m7 8.5 1.8 7 3.2-5.2 3.2 5.2 1.8-7"/>',
   'convert:ppt': '<rect x="3" y="3" width="18" height="18" rx="3.5"/><path d="M9.5 17V7.5h3.8a2.9 2.9 0 0 1 0 5.8H9.5"/>'
 };
@@ -66,14 +70,17 @@ mk('text', { class: 'hub-lb', y: 24 }, xx).textContent = 'Close';
 const upLabel = up.querySelector('.hub-up-lb');
 
 /* ---------- operation rules ---------- */
-const stats = () => { const pdf = files.filter(f => f.ext === '.pdf').length; return { n: files.length, pdf, ppt: files.length - pdf }; };
+const kindOf = ext => ext === '.pdf' ? 'pdf' : (ext === '.pptx' || ext === '.ppt') ? 'ppt' : 'word';
+const stats = () => { const c = { pdf: 0, ppt: 0, word: 0 }; files.forEach(f => c[kindOf(f.ext)]++); return { n: files.length, ...c }; };
 const ok = label => ({ ok: true, label }), no = reason => ({ ok: false, reason });
+const TARGET = { 'convert:word': ['word', 'Word'], 'convert:ppt': ['ppt', 'PowerPoint'], 'convert:pdf': ['pdf', 'PDF'] };
 function describe(op) {
   const s = stats(), two = s.n < 2 ? no('Add at least 2 files to merge') : null;
   switch (op) {
     case 'merge': return two || ok('merge');
-    case 'merge:pdf': return two || (s.ppt ? no('Queue has presentations. Use Mixed.') : ok('merge into a PDF'));
-    case 'merge:pptx': return two || (s.pdf ? no('Queue has PDFs. Use Mixed.') : ok('merge into a PPTX'));
+    case 'merge:pdf': return two || (s.n > s.pdf ? no("Queue has files that aren't PDFs. Use Mixed.") : ok('merge into a PDF'));
+    case 'merge:pptx': return two || (s.n > s.ppt ? no("Queue has files that aren't presentations. Use Mixed.") : ok('merge into a PPTX'));
+    case 'merge:docx': return two || (s.n > s.word ? no("Queue has files that aren't Word documents. Use Mixed.") : ok('merge into a Word document'));
     case 'merge:mixed': return two || ok('merge into a PDF');
     case 'convert': case 'convert:word': case 'convert:ppt': {
       if (!s.pdf) return no('Convert needs at least one PDF');
