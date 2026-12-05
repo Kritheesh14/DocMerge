@@ -988,31 +988,77 @@
       <button class="tool-tab" id="tab-convert" onclick="switchTool('convert')">Convert</button>
     </div>
 
-    <div class="drop-zone" id="drop-zone">
-      <input type="file" id="file-input" multiple accept=".pdf,.pptx,.ppt" />
-      <div class="drop-icon">
-        <svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <path d="M20 28V12M12 20l8-8 8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M8 30h24" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-        </svg>
+    <div id="merge-panel">
+      <div class="legend">
+        <span><span class="legend-dot" style="background:var(--pdf-clr)"></span>PDF</span>
+        <span><span class="legend-dot" style="background:var(--ppt-clr)"></span>PPTX / PPT</span>
+        <span style="margin-left:auto; font-size: 0.6rem;">Drag rows to reorder</span>
       </div>
-      <div class="drop-title">Drop files here or click to browse</div>
-      <div class="drop-hint">
-        Accepts <em>PDF</em> and <em>PPTX / PPT</em> &middot; Max <em>20 files</em><br>
-        Mixed formats &rarr; PPTXs auto-converted to PDF, then merged
+
+      <div class="drop-zone" id="drop-zone">
+        <input type="file" id="file-input" multiple accept=".pdf,.pptx,.ppt" />
+        <div class="drop-icon">
+          <svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M20 28V12M12 20l8-8 8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M8 30h24" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div class="drop-title">Drop files here or click to browse</div>
+        <div class="drop-hint">
+          Accepts <em>PDF</em> and <em>PPTX / PPT</em> &middot; Max <em>20 files</em><br>
+          Mixed formats &rarr; PPTXs auto-converted to PDF, then merged
+        </div>
+      </div>
+
+      <div>
+        <div class="list-header">
+          <span>Queue</span>
+          <button class="btn-clear" id="clear-btn">Clear all</button>
+        </div>
+      </div>
+
+      <div id="file-list">
+        <div class="empty-state">No files yet &mdash; add some above</div>
+      </div>
+
+      <div id="mode-badge"></div>
+
+      <div class="naming-container">
+        <span class="naming-label">Output Filename</span>
+        <div class="naming-input-wrapper">
+          <input type="text" id="filename-input" class="filename-input" placeholder="merged" value="merged" spellcheck="false" />
+          <span id="ext-preview" class="filename-ext-preview">.pdf</span>
+        </div>
+      </div>
+
+      <div class="progress-wrap" id="progress-wrap">
+        <div class="progress-bar" id="progress-bar"></div>
+      </div>
+
+      <div class="merge-row">
+        <button id="merge-btn" disabled>Merge Files</button>
       </div>
     </div>
 
-    <div>
-      <div class="list-header">
-        <span>Queue</span>
-        <button class="btn-clear" id="clear-btn">Clear all</button>
+    <div id="convert-panel" style="display:none;">
+      <div class="legend">
+        <span><span class="legend-dot" style="background:var(--pdf-clr)"></span>PDF in</span>
+        <span style="margin-left:auto; font-size: 0.6rem;">One file at a time</span>
       </div>
-    </div>
 
-    <div id="file-list">
-      <div class="empty-state">No files yet &mdash; add some above</div>
-    </div>
+      <div class="drop-zone" id="convert-drop-zone">
+        <input type="file" id="convert-file-input" accept=".pdf" />
+        <div class="drop-icon">
+          <svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M20 28V12M12 20l8-8 8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M8 30h24" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div class="drop-title" id="convert-drop-title">Drop a PDF here or click to browse</div>
+        <div class="drop-hint">
+          Converts to fully editable <em>Word</em> or <em>PowerPoint</em> files
+        </div>
+      </div>
 
     <div id="mode-badge"></div>
 
@@ -1267,4 +1313,3 @@
   }
 </script>
 </body>
-</html>
