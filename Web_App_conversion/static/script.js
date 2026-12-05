@@ -254,36 +254,38 @@ async function runOp(op) {
     let r, fallback;
     if (kind === 'merge') {
       const name = nameIn.value.trim() || 'merged';
-      r = await post('/merge', { filename: name, mode: sub }); fallback = name + (sub === 'pptx' ? '.pptx' : '.pdf');
+      r = await post('/merge', { filename: name, mode: sub }); fallback = name + ({ pptx: '.pptx', docx: '.docx' }[sub] || '.pdf');
     } else {
-      const ids = files.filter(f => f.ext === '.pdf').map(f => f.id);
+      const target = TARGET[op][0], ids = files.filter(f => kindOf(f.ext) !== target).map(f => f.id);
       r = await post(`/convert/${sub}`, { ids }); fallback = ids.length > 1 ? `converted_${sub}.zip` : 'converted';
     }
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Operation failed.');
     const blob = await r.blob(), cd = r.headers.get('Content-Disposition') || '', m = cd.match(/filename="?([^";]+)"?/i);
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = m ? m[1] : fallback;
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    const skipped = kind === 'convert' ? stats().ppt : 0;
-    toast(skipped ? `Download started. Skipped ${skipped} non-PDF file${skipped > 1 ? 's' : ''}.` : 'Download started', 'success');
+    const skipped = kind === 'convert' ? stats()[TARGET[op][0]] : 0;
+    toast(skipped ? `Download started. Skipped ${skipped} file${skipped > 1 ? 's' : ''} already in that format.` : 'Download started', 'success');
   } catch (err) { toast(err.message || 'Operation failed.', 'error'); }
   finally { busy = false; con.classList.remove('busy'); progress(false); caption_(); }
 }
 
 /* ---------- render ---------- */
 const esc = s => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const defaultExt = () => { const s = stats(); return s.n && !s.pdf ? '.pptx' : '.pdf'; };
+const defaultExt = () => { const s = stats(); return s.n && s.ppt === s.n ? '.pptx' : s.n && s.word === s.n ? '.docx' : '.pdf'; };
 function render() {
   const s = stats(), was = queue.hidden;
   queue.hidden = !files.length; if (was && files.length) { queue.classList.remove('enter'); void queue.offsetWidth; queue.classList.add('enter'); }
   stage.classList.toggle('has-files', !!files.length); con.classList.toggle('has-files', !!files.length);
   countEl.textContent = files.length;
-  fileList.innerHTML = files.map((f, i) => { const k = f.ext === '.pdf' ? 'pdf' : 'pptx';
+  fileList.innerHTML = files.map((f, i) => { const k = { pdf: 'pdf', ppt: 'pptx', word: 'docx' }[kindOf(f.ext)];
     return `<div class="file-row" data-id="${esc(f.id)}"><span class="drag-handle" title="Drag to reorder">⣿</span><span class="row-index ${k}">${i + 1}</span>
       <span class="row-name" title="${esc(f.name)}">${esc(f.name)}</span><span class="row-ext ${k}">${f.ext.slice(1).toUpperCase()}</span>
       <div class="row-btns"><button class="icon-btn" data-act="up" title="Move up">▲</button><button class="icon-btn" data-act="dn" title="Move down">▼</button><button class="icon-btn remove" data-act="rm" title="Remove">✕</button></div></div>`; }).join('');
   badge.style.display = files.length ? 'block' : 'none';
-  badge.className = !s.ppt ? 'pdf' : !s.pdf ? 'pptx' : 'mixed';
-  badge.textContent = !s.ppt ? 'All PDFs: merge as PDF' : !s.pdf ? 'All presentations: merge as PPTX, or Mixed for a PDF' : 'Mixed formats: choose Mixed to merge into one PDF';
+  const only = s.n && (s.pdf === s.n ? 'pdf' : s.ppt === s.n ? 'pptx' : s.word === s.n ? 'docx' : '');
+  badge.className = only || 'mixed';
+  badge.textContent = { pdf: 'All PDFs: merge as PDF', pptx: 'All presentations: merge as PPTX, or Mixed for a PDF',
+    docx: 'All Word documents: merge as DOCX, or Mixed for a PDF' }[only] || 'Mixed formats: choose Mixed to merge into one PDF';
   extEl.textContent = defaultExt();
   ring.querySelectorAll('.petal').forEach(g => { const d = describe(g.dataset.op);
     g.classList.toggle('disabled', !d.ok); g.setAttribute('aria-disabled', !d.ok); g.querySelector('title').textContent = d.ok ? g.dataset.op : d.reason; });
