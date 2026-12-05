@@ -82,10 +82,10 @@ function describe(op) {
     case 'merge:pptx': return two || (s.n > s.ppt ? no("Queue has files that aren't presentations. Use Mixed.") : ok('merge into a PPTX'));
     case 'merge:docx': return two || (s.n > s.word ? no("Queue has files that aren't Word documents. Use Mixed.") : ok('merge into a Word document'));
     case 'merge:mixed': return two || ok('merge into a PDF');
-    case 'convert': case 'convert:word': case 'convert:ppt': {
-      if (!s.pdf) return no('Convert needs at least one PDF');
-      const t = op === 'convert:word' ? 'Word' : 'PowerPoint';
-      return ok(op === 'convert' ? 'convert' : `convert ${s.pdf} PDF${s.pdf > 1 ? 's' : ''} to ${t}`);
+    case 'convert': return s.n ? ok('convert') : no('Add a file to convert');
+    case 'convert:word': case 'convert:ppt': case 'convert:pdf': {
+      const [k, t] = TARGET[op], n = s.n - s[k];
+      return n ? ok(`convert ${n} file${n > 1 ? 's' : ''} to ${t}`) : no(`Everything is already ${t}`);
     }
   }
 }
@@ -101,7 +101,7 @@ function syncFocus() {
 function openRing() { if (busy || !files.length) return false; isOpen = true; con.classList.add('is-open'); syncFocus(); caption_(); return true; }
 function closeRing() { isOpen = false; con.classList.remove('is-open'); setExpanded(null); setHover(null); caption_(); }
 function caption_() {
-  caption.textContent = busy ? 'Working on it…' : !files.length ? 'Tap Upload or drop PDF and PPT files here. Up to 20 files.'
+  caption.textContent = busy ? 'Working on it…' : !files.length ? 'Tap Upload or drop PDF, PowerPoint and Word files here. Up to 20 files.'
     : isOpen ? 'Drag your files onto Merge or Convert.' : 'Hold Upload to open Merge and Convert, then drag your files onto one.';
   upLabel.textContent = busy ? 'Working' : 'Upload';
 }
@@ -114,7 +114,7 @@ function setHover(g) {
   if (hoverEl) hoverEl.classList.remove('is-hover');
   hoverEl = g; if (g) g.classList.add('is-hover');
   const op = g && g.dataset.op;
-  extEl.textContent = op && op.startsWith('merge:') ? (op === 'merge:pptx' ? '.pptx' : '.pdf') : defaultExt();
+  extEl.textContent = op && op.startsWith('merge:') ? ({ 'merge:pptx': '.pptx', 'merge:docx': '.docx' }[op] || '.pdf') : defaultExt();
 }
 function hoverAt(x, y) {
   const g = opAt(x, y);
@@ -225,11 +225,11 @@ function ripple() {
 async function uploadFiles(list) {
   const form = new FormData(); let n = 0;
   for (const f of list) {
-    if (!['pdf', 'pptx', 'ppt'].includes(f.name.split('.').pop().toLowerCase()) || files.length + n >= MAX) continue;
+    if (!['pdf', 'pptx', 'ppt', 'docx', 'doc'].includes(f.name.split('.').pop().toLowerCase()) || files.length + n >= MAX) continue;
     form.append('files', f); n++;
   }
   fileInput.value = '';
-  if (!n) { toast(files.length >= MAX ? `Queue is full (${MAX} files).` : 'Only PDF, PPTX and PPT files are accepted.', 'error'); return; }
+  if (!n) { toast(files.length >= MAX ? `Queue is full (${MAX} files).` : 'Only PDF, PowerPoint (PPTX/PPT) and Word (DOCX/DOC) files are accepted.', 'error'); return; }
   ripple(); progress(true);
   try {
     const d = await (await fetch('/upload', { method: 'POST', body: form })).json();
