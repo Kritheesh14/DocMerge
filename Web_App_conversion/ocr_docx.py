@@ -1101,3 +1101,128 @@ def pdf_to_docx_ocr(pdf_path, output_path, dpi=300, font="Times New Roman",
 # --------------------------------------------------------------------------- #
 # PowerPoint output
 # --------------------------------------------------------------------------- #
+def _line_pitch_px(rows: List[Row]) -> float:
+    """Typical baseline-to-baseline distance inside a paragraph (px)."""
+    ref_h = statistics.median(r.h for r in rows)
+    diffs = [b.yc - a.yc for a, b in zip(rows, rows[1:])
+             if not a.tabbed and not b.tabbed and a.cls == b.cls
+             and 1.0 * ref_h < b.yc - a.yc < 4.0 * ref_h]
+    if not diffs:
+        return 1.45 * ref_h
+    low = float(np.percentile(diffs, 20))
+    return float(statistics.median([d for d in diffs if d <= 1.2 * low]))
+
+
+def pdf_to_pptx_ocr(pdf_path, output_path, dpi=300, font="Times New Roman",
+                    skip_stamps=None):
+    """Convert a (partly) scanned PDF to PowerPoint: one slide per page.
+
+    Same engine as the Word converter.  Each slide gets
+      * the picture layer full-slide, at the back (stamps, logos, photos, ...),
+      * the body text as real text boxes at their original positions.
+    """
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import MSO_AUTO_SIZE, PP_ALIGN
+    from pptx.util import Emu, Pt
+    import io
+
+    pages, body_pt, make_size_of = analyse_pdf(pdf_path, dpi, skip_stamps)
+    E = 12700                                              # EMU per point
+    prs = Presentation()
+    prs.slide_width = Emu(int(pages[0].width_pt * E))
+    prs.slide_height = Emu(int(pages[0].height_pt * E))
+    blank = prs.slide_layouts[6]
+    align_map = {"left": PP_ALIGN.LEFT, "center": PP_ALIGN.CENTER,
+                 "right": PP_ALIGN.RIGHT, "justify": PP_ALIGN.JUSTIFY}
+
+    for pg in pages:
+        slide = prs.slides.add_slide(blank)
+        k = min(prs.slide_width / (pg.width_pt * E), prs.slide_height / (pg.height_pt * E))
+        px = lambda v: v / pg.scale * k * E                 # page px -> slide EMU
+        pt_ = lambda v: v / pg.scale * k                    # page px -> slide points
+
+        if pg.background:
+            slide.shapes.add_picture(io.BytesIO(pg.background), 0, 0,
+                                     prs.slide_width, prs.slide_height)
+        rows = pg.rows
+        if not rows:
+            if pg.note:
+                tb = slide.shapes.add_textbox(Emu(int(36 * E)), Emu(int(36 * E)),
+                                              Emu(int(400 * E)), Emu(int(30 * E)))
+                tb.text_frame.text = pg.note
+            continue
+
+        W_px = pg.width_pt * pg.scale
+        left, right = _page_geometry(rows, W_px)
+        _classify_rows(rows, W_px, left, right)
+        size_of = make_size_of(pg)
+        pitch_px = _line_pitch_px(rows)
+        paras = _build_paragraphs(rows, W_px, left, right, size_of, pitch_px, pg.scale)
+
+        def style_run(run, w, size):
+            f = run.font
+            f.name = font
+            f.size = Pt(min(max(round(2 * (w.size_pt if (w.exact and w.size_pt) else size) * k) / 2, 4), 200))
+            f.bold = True if w.bold else None
+            f.italic = True if w.italic else None
+            f.underline = True if w.underline else None
+            f.color.rgb = RGBColor(0, 0, 0)
+            if w.font:
+                f.name = w.font
+
+        for p in paras:
+            first = p.rows[0]
+            n = len(p.rows)
+            line_pt = pt_(pitch_px) if n > 1 else max(pt_(first.h) * 1.45, p.size_pt * k * 1.2)
+            top_px = first.yc - (0.5 * line_pt / k * pg.scale)
+            if first.tabbed:                       # each tab segment = its own box
+                for seg in first.segments:
+                    x0, x1 = min(w.x0 for w in seg), max(w.x1 for w in seg)
+                    tb = slide.shapes.add_textbox(Emu(int(px(x0))), Emu(int(px(top_px))),
+                                                  Emu(int(px(x1 - x0) * 1.08 + 20 * E)), Emu(int(line_pt * E)))
+                    tf = tb.text_frame
+                    tf.word_wrap = False
+                    tf.auto_size = MSO_AUTO_SIZE.NONE
+                    tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+                    par = tf.paragraphs[0]
+                    par.line_spacing = Pt(line_pt)
+                    for wi, w in enumerate(seg):
+                        run = par.add_run()
+                        run.text = w.text + (" " if wi < len(seg) - 1 else "")
+                        style_run(run, w, p.size_pt)
+                continue
+
+            if p.align in ("center", "right"):
+                bx0, bx1 = left, right
+            else:
+                bx0 = left + p.left_indent
+                bx1 = max(right, max(r.x1 for r in p.rows))
+            width = px(bx1 - bx0) * 1.03                   # tiny slack so lines don't wrap early
+            tb = slide.shapes.add_textbox(Emu(int(px(bx0))), Emu(int(px(top_px))),
+                                          Emu(int(width)), Emu(int(line_pt * n * E)))
+            tf = tb.text_frame
+            tf.word_wrap = True
+            tf.auto_size = MSO_AUTO_SIZE.NONE
+            tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+            par = tf.paragraphs[0]
+            par.alignment = align_map[p.align]
+            par.line_spacing = Pt(line_pt)
+            if p.first_indent and p.align in ("left", "justify"):
+                pPr = par._p.get_or_add_pPr()
+                pPr.set("marL", "0")
+                pPr.set("indent", str(int(px(p.first_indent))))
+
+            buf, buf_w = "", None
+            for w, glue, strip_hyph in _join_row_texts(p.rows):
+                txt = w.text[:-1] if strip_hyph else w.text
+                key = (w.bold, w.italic, w.font, w.size_pt, w.underline)
+                if buf_w is not None and key != (buf_w.bold, buf_w.italic, buf_w.font, buf_w.size_pt, buf_w.underline):
+                    run = par.add_run(); run.text = buf; style_run(run, buf_w, p.size_pt); buf = ""
+                buf_w = w if buf == "" else buf_w
+                buf += txt + glue
+            if buf_w is not None:
+                run = par.add_run(); run.text = buf.rstrip(); style_run(run, buf_w, p.size_pt)
+
+    prs.save(output_path)
+    return output_path
