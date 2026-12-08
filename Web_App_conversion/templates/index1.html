@@ -1060,22 +1060,27 @@
         </div>
       </div>
 
-    <div id="mode-badge"></div>
-
-    <div class="naming-container">
-      <span class="naming-label">Output Filename</span>
-      <div class="naming-input-wrapper">
-        <input type="text" id="filename-input" class="filename-input" placeholder="merged" value="merged" spellcheck="false" />
-        <span id="ext-preview" class="filename-ext-preview">.pdf</span>
+      <div id="convert-file-row" class="file-row" style="display:none;">
+        <span class="row-index pdf">1</span>
+        <span class="row-name" id="convert-file-name"></span>
+        <span class="row-ext pdf">PDF</span>
+        <div class="row-btns">
+          <button class="icon-btn remove" title="Remove" onclick="clearConvertFile()">&#10005;</button>
+        </div>
       </div>
-    </div>
 
-    <div class="progress-wrap" id="progress-wrap">
-      <div class="progress-bar" id="progress-bar"></div>
-    </div>
+      <div class="progress-wrap" id="convert-progress-wrap">
+        <div class="progress-bar" id="convert-progress-bar"></div>
+      </div>
 
-    <div class="merge-row">
-      <button id="merge-btn" disabled>Merge Files</button>
+      <div class="convert-btn-row">
+        <button id="convert-word-btn" class="convert-btn" disabled onclick="convertFile('word')">
+          Convert to Word
+        </button>
+        <button id="convert-ppt-btn" class="convert-btn" disabled onclick="convertFile('ppt')">
+          Convert to PowerPoint
+        </button>
+      </div>
     </div>
 
   </div>
@@ -1311,5 +1316,127 @@
     toast.className = 'show' + (type ? ' ' + type : '');
     toastTimer = setTimeout(() => { toast.className = ''; }, 3200);
   }
+
+  /* ============================================
+     TOOL TABS — Merge vs Convert
+  ============================================ */
+  function switchTool(tool) {
+    const mergePanel   = document.getElementById('merge-panel');
+    const convertPanel = document.getElementById('convert-panel');
+    const tabMerge      = document.getElementById('tab-merge');
+    const tabConvert    = document.getElementById('tab-convert');
+    const mergeCounter  = document.getElementById('merge-counter');
+    if (tool === 'convert') {
+      mergePanel.style.display = 'none';
+      convertPanel.style.display = '';
+      tabMerge.classList.remove('active');
+      tabConvert.classList.add('active');
+      mergeCounter.style.display = 'none';
+    } else {
+      mergePanel.style.display = '';
+      convertPanel.style.display = 'none';
+      tabConvert.classList.remove('active');
+      tabMerge.classList.add('active');
+      mergeCounter.style.display = '';
+    }
+  }
+
+  /* ============================================
+     CONVERT — PDF to Word / PDF to PowerPoint
+  ============================================ */
+  let convertFile_ = null;
+
+  const convertDropZone  = document.getElementById('convert-drop-zone');
+  const convertFileInput = document.getElementById('convert-file-input');
+  const convertFileRow   = document.getElementById('convert-file-row');
+  const convertFileName  = document.getElementById('convert-file-name');
+  const convertDropTitle = document.getElementById('convert-drop-title');
+  const convertWordBtn   = document.getElementById('convert-word-btn');
+  const convertPptBtn    = document.getElementById('convert-ppt-btn');
+  const convertProgressW = document.getElementById('convert-progress-wrap');
+
+  convertFileInput.addEventListener('change', () => {
+    if (convertFileInput.files.length) pickConvertFile(convertFileInput.files[0]);
+  });
+  convertDropZone.addEventListener('dragover', e => { e.preventDefault(); convertDropZone.classList.add('drag-over'); });
+  convertDropZone.addEventListener('dragleave', () => convertDropZone.classList.remove('drag-over'));
+  convertDropZone.addEventListener('drop', e => {
+    e.preventDefault();
+    convertDropZone.classList.remove('drag-over');
+    if (e.dataTransfer.files.length) pickConvertFile(e.dataTransfer.files[0]);
+  });
+
+  function pickConvertFile(file) {
+    if (!file.name.toLowerCase().endsWith('.pdf')) {
+      showToast('Only PDF files are accepted here.', 'error');
+      return;
+    }
+    convertFile_ = file;
+    convertFileName.textContent = file.name;
+    convertFileRow.style.display = 'flex';
+    convertDropTitle.textContent = 'Replace file';
+    convertWordBtn.disabled = false;
+    convertPptBtn.disabled = false;
+    convertFileInput.value = '';
+  }
+
+  function clearConvertFile() {
+    convertFile_ = null;
+    convertFileRow.style.display = 'none';
+    convertDropTitle.textContent = 'Drop a PDF here or click to browse';
+    convertWordBtn.disabled = true;
+    convertPptBtn.disabled = true;
+  }
+
+  async function convertFile(kind) {
+    if (!convertFile_) { showToast('Add a PDF first.', 'error'); return; }
+    const btn = kind === 'word' ? convertWordBtn : convertPptBtn;
+    const otherBtn = kind === 'word' ? convertPptBtn : convertWordBtn;
+    const label = kind === 'word' ? 'Convert to Word' : 'Convert to PowerPoint';
+
+    btn.disabled = true;
+    otherBtn.disabled = true;
+    btn.textContent = 'Converting...';
+    convertProgressW.className = 'progress-wrap active indeterminate';
+
+    const form = new FormData();
+    form.append('file', convertFile_);
+
+    try {
+      const r = await fetch(`/convert/${kind === 'word' ? 'word' : 'ppt'}`, {
+        method: 'POST',
+        body: form,
+      });
+      convertProgressW.className = 'progress-wrap';
+      btn.textContent = label;
+      btn.disabled = false;
+      otherBtn.disabled = false;
+
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        showToast(d.error || 'Conversion failed.', 'error');
+        return;
+      }
+      const blob = await r.blob();
+      const url  = URL.createObjectURL(blob);
+      const a    = document.createElement('a');
+      const cd   = r.headers.get('Content-Disposition') || '';
+      const match = cd.match(/filename="?([^"]+)"?/);
+      const fallbackExt = kind === 'word' ? '.docx' : '.pptx';
+      a.download = match ? match[1] : convertFile_.name.replace(/\.pdf$/i, fallbackExt);
+      a.href = url;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('Download started', 'success');
+    } catch (e) {
+      convertProgressW.className = 'progress-wrap';
+      btn.textContent = label;
+      btn.disabled = false;
+      otherBtn.disabled = false;
+      showToast('Conversion failed.', 'error');
+    }
+  }
 </script>
 </body>
+</html>
+
