@@ -1,7 +1,7 @@
 {
   "name": "Merge Studio",
   "short_name": "MergeStudio",
-  "description": "A refined studio for combining PDF and presentation files.",
+  "description": "A refined studio for combining and converting PDF, presentation and Word files.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0e0d0f",
