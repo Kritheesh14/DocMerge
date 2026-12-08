@@ -15,7 +15,7 @@
 
 <nav class="top-nav">
   <div class="nav-wordmark"><span class="nav-mark"></span>Merge Studio</div>
-  <div class="nav-tag">PDF &amp; slides, combined or converted</div>
+  <div class="nav-tag">PDF, slides &amp; Word, combined or converted</div>
 </nav>
 
 <main id="stage">
@@ -32,7 +32,7 @@
   </div>
   <p id="console-caption" aria-live="polite"></p>
 
-  <input type="file" id="file-input" multiple accept=".pdf,.pptx,.ppt" hidden />
+  <input type="file" id="file-input" multiple accept=".pdf,.pptx,.ppt,.docx,.doc" hidden />
 
   <section class="queue" id="queue" hidden>
     <div class="queue-head">
@@ -42,6 +42,7 @@
     <div class="legend">
       <span><span class="legend-dot" style="background:var(--pdf-clr)"></span>PDF</span>
       <span><span class="legend-dot" style="background:var(--ppt-clr)"></span>PPTX / PPT</span>
+      <span><span class="legend-dot" style="background:var(--word-clr)"></span>DOCX / DOC</span>
       <span class="tip" style="margin-left:auto">Drag ⣿ to reorder. Drag a row onto the ring to use all files.</span>
     </div>
     <div id="file-list"></div>
@@ -63,3 +64,4 @@
 <script src="/static/script.js?v={{ v }}"></script>
 </body>
 </html>
+
