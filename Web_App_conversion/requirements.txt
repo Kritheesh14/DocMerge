@@ -3,3 +3,10 @@ pypdf
 python-pptx
 pdf2docx
 PyMuPDF
+mupdf
+pytesseract
+docxcompose
+opencv-python-headless
+numpy
+python-docx
+Pillow
